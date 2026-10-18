@@ -3,7 +3,7 @@
   "name": "Finally A Reader",
   "version": "0.1.2",
   "minAppVersion": "1.14.4",
-  "description": "Read and annotate PDFs and EPUBs, no learning curve, sidebar annotation tracker, one click to turn annotations into a Markdown file.",
+  "description": "Read, highlight, and annotate PDFs and EPUBs with no learning curve, a clean layout, a sidebar annotation tracker, and one click to turn annotations into Markdown.",
   "author": "david-fcp",
   "authorUrl": "https://github.com/david-fcp",
   "isDesktopOnly": false
