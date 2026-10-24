@@ -4,7 +4,7 @@
 
 This plugin suits anyone who wants to simply highlight and add notes to a PDF or EPUB file, keep track of those annotations in a sidebar, and then be able to instantly generate a markdown file containing all of those notes.
 
-For me, this replaces both Zotero AND my clunky or invasive EPUB readers. Enjoy!
+For me, this replaces both Zotero AND my ugly EPUB readers. Enjoy!
 
 ![Highlighting a sentence, then adding a note to it in the sidebar](https://raw.githubusercontent.com/david-fcp/finally-a-reader/main/assets/highlight.gif)
 
