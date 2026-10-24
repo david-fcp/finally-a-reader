@@ -76,7 +76,7 @@ m._compile(
     "annotationItems,compareOrder,findAnnotation,annotationTarget,pdfInnerOf,AnnotationsView," +
     "searchWords,wordMatches,editDistance,matchesQuery,destPoint,footnoteRegion," +
     "resolveBookPath,drmProtected,snapOffset,findQuote,validTextSize,readZip,uprightPage,findQuoteAcross,scopeCss,cssRules,scopeSelectorList," +
-    "normalisePalette,movePaletteColour,colourName,selectionButtons," +
+    "normalisePalette,movePaletteColour,colourName,selectionButtons,isUnderline,deleteLabel,PALETTES," +
     "validZoom,pdfViewerOf,pruneZooms,placeBox,clampToViewport,sanitiseAnnotations,sidecarPathFor};\n",
   P
 );
@@ -613,6 +613,7 @@ const mixed = {
 };
 
 eq("nothing to say produces nothing", X({ highlights: [], notes: [] }), "");
+eq("an underline goes in the note as a highlight does", X({ highlights: [hl("under", [r(1, 0.1)], { style: "underline", note: "why" })], notes: [] }), '- "under"\n\t- why\n');
 eq("missing arrays are tolerated", X({}), "");
 eq("by default, a highlight is a bullet in double quotation marks", X({ highlights: [hl("hello there", [r(1, 0.1)])], notes: [] }), '- "hello there"\n');
 eq("a PDF's own line breaks inside a highlight are collapsed", X({ highlights: [hl("broken\nacross   lines", [r(1, 0)])], notes: [] }), '- "broken across lines"\n');
@@ -2206,6 +2207,34 @@ console.log("\n--- clampToViewport");
     let used = null;
     T.selectionButtons({ highlight: (c) => (used = c), copy: () => {} }, ["#ffeb3b", "#a8e6a1"])[1].run();
     eq("and highlights in its own colour", used, "#a8e6a1");
+  }
+
+  console.log("\n--- underline colours");
+  {
+    const defaults = { menuColours: ["#ffeb3b"], spareColours: ["#a8e6a1"], underlineMenuColours: ["#e53935"], underlineSpareColours: ["#1e88e5", "#43a047"] };
+    eq("settings from before underlines get the default ones", T.normalisePalette({ menuColours: ["#ffeb3b"], spareColours: [] }, defaults, "underline"), { menu: ["#e53935"], spare: ["#1e88e5", "#43a047"] });
+    eq("an empty underline menu stays empty", T.normalisePalette({ underlineMenuColours: [], underlineSpareColours: ["#e53935"] }, defaults, "underline"), { menu: [], spare: ["#e53935"] });
+    eq("an underline colour can also be a highlight colour", T.normalisePalette({ menuColours: ["#e53935"], underlineMenuColours: ["#E53935"], underlineSpareColours: [] }, defaults, "underline"), { menu: ["#e53935"], spare: [] });
+    eq("but not twice in its own palette", T.normalisePalette({ underlineMenuColours: ["#e53935"], underlineSpareColours: ["#e53935", "bad"] }, defaults, "underline"), { menu: ["#e53935"], spare: [] });
+    eq("the highlight palette is unchanged by the underline one", T.normalisePalette({ menuColours: ["#ffeb3b"], spareColours: [], underlineMenuColours: [] }, defaults, "highlight"), { menu: ["#ffeb3b"], spare: [] });
+    eq("the last underline colour can be dragged out of the menu", T.movePaletteColour(["#e53935"], [], { list: "menu", index: 0 }, { list: "spare", index: 0 }, true), { menu: [], spare: ["#e53935"] });
+    eq("each palette is kept in its own settings", T.PALETTES.underline, { menu: "underlineMenuColours", spare: "underlineSpareColours" });
+
+    const actions = { highlight: () => {}, underline: () => {}, note: () => {}, copy: () => {} };
+    eq("underliners come after the highlighters", T.selectionButtons(actions, ["#ffeb3b"], ["#e53935"]).map((b) => b.label), ["Highlight", "Underline", "Add note", "Copy"]);
+    eq("with several, each is named", T.selectionButtons(actions, ["#ffeb3b"], ["#e53935", "#1e88e5"]).map((b) => b.label), ["Highlight", "Underline red", "Underline blue", "Add note", "Copy"]);
+    eq("an empty underline menu offers no underliner", T.selectionButtons(actions, ["#ffeb3b"], []).map((b) => b.label), ["Highlight", "Add note", "Copy"]);
+    eq("nor does a document that can't be changed", T.selectionButtons({ highlight: null, underline: null, copy: () => {} }, ["#ffeb3b"], ["#e53935"]).map((b) => b.label), ["Copy"]);
+    eq("an underliner has its own icon and colour", (({ icon, colour }) => ({ icon, colour }))(T.selectionButtons(actions, ["#ffeb3b"], ["#e53935"])[1]), { icon: "underline", colour: "#e53935" });
+    let used = null;
+    T.selectionButtons({ highlight: () => {}, underline: (c) => (used = c), copy: () => {} }, ["#ffeb3b"], ["#e53935", "#1e88e5"])[2].run();
+    eq("and underlines in its own colour", used, "#1e88e5");
+
+    eq("a highlight with no style is a highlight", T.isUnderline({ text: "a" }), false);
+    eq("an underline is one", T.isUnderline({ text: "a", style: "underline" }), true);
+    eq("deleting says which", [{ kind: "note", obj: {} }, { kind: "highlight", obj: {} }, { kind: "highlight", obj: { style: "underline" } }].map(T.deleteLabel), ["Delete note", "Delete highlight", "Delete underline"]);
+    const kept = T.sanitiseAnnotations({ highlights: [{ id: "u", text: "t", style: "underline", rects: [] }], notes: [] });
+    eq("an underline's style survives being read", kept.highlights[0].style, "underline");
   }
 
   console.log("\n--- annotations files as read");

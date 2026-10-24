@@ -13,7 +13,7 @@ For me, this replaces both Zotero AND my ugly EPUB readers. Enjoy!
 # Other features
 - Search your annotations in the sidebar
 - Undo and redo functionality (this is rare!)
-- Add, subtract, and choose your own highlight colours
+- Add, subtract, and choose your own highlight and underline colours
 - Hover preview for footnotes, endnotes, and chapters
 - Formatting for the markdown file can be changed in the settings
 - Reorder annotations by date added or where they appear in the document

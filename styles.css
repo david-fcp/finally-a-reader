@@ -31,6 +31,15 @@
   cursor: pointer;
 }
 
+/* An underline: the same box, with only its bottom edge drawn. */
+.mpa-highlight.is-underline {
+  box-sizing: border-box;
+  background-color: transparent;
+  border-bottom: 2px solid var(--mpa-color, #e53935);
+  opacity: 1;
+  mix-blend-mode: normal;
+}
+
 /* ------------------------------------------------------------ note markers */
 
 /* Note markers sit in the page's left margin, level with whatever they belong
@@ -162,6 +171,12 @@
   cursor: pointer;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* An underline's words are underlined in its colour. */
+.mpa-card.is-underline .mpa-card-quote {
+  text-decoration: underline 2px var(--mpa-color, #e53935);
+  text-underline-offset: 3px;
 }
 
 /* A long quote shows five lines, the last fading out, until it is clicked. */

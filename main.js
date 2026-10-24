@@ -37,6 +37,10 @@ const DEFAULT_SETTINGS = {
      moved into it. */
   menuColours: ['#ffeb3b'],
   spareColours: ['#a8e6a1', '#9fd3ff'],
+  /* Underline colours, the same way, offered after the highlighters. The
+     menu may be left empty, which takes underlining out of it. */
+  underlineMenuColours: ['#e53935'],
+  underlineSpareColours: ['#1e88e5', '#43a047'],
   snapToWords: true,
   rememberZoom: true,
   /* 'position' or 'date'. */
@@ -934,7 +938,7 @@ class FinallyAReaderPlugin extends Plugin {
       if (!state.container.contains(range.commonAncestorContainer)) return;
       this.selectionBar.show(
         selectionEnd(range),
-        this.selectionActions(state.doc, (c) => this.addHighlightsFromSelection(state, c), () => selection.toString()),
+        this.selectionActions(state.doc, (c, style) => this.addHighlightsFromSelection(state, c, style), () => selection.toString()),
         state.container.ownerDocument
       );
     }, 0);
@@ -985,19 +989,35 @@ class FinallyAReaderPlugin extends Plugin {
     return (this.settings && this.settings.menuColours) || [];
   }
 
+  underlineColours() {
+    return (this.settings && this.settings.underlineMenuColours) || [];
+  }
+
+  /* The selection bar's buttons for the actions of a selection. */
+  selectionButtonsFor(actions) {
+    return selectionButtons(actions, this.menuColours(), this.underlineColours());
+  }
+
+  /* The colour a new highlight or underline is recorded in. */
+  annotationColour(colour, style) {
+    if (HEX_COLOR_RE.test(colour || '')) return colour;
+    return style === 'underline' ? this.underlineColours()[0] || DEFAULT_SETTINGS.underlineMenuColours[0] : this.settings.highlightColor;
+  }
+
   /* What the selection bar and the right-click menu do with a selection, for
-     either kind of document: `make` turns the selection into a highlight and
-     returns its id. */
+     either kind of document: `make` turns the selection into a highlight, or
+     an underline, and returns its id. */
   selectionActions(doc, make, text) {
     const editable = !doc.readOnly;
-    const highlight = (colour) => {
+    const highlight = (colour, style) => {
       if (!this.canEdit(doc)) return null;
-      const id = make(colour);
+      const id = make(colour, style);
       if (id) this.showInSidebar(doc, id);
       return id;
     };
     return {
       highlight: editable ? highlight : null,
+      underline: editable ? (colour) => highlight(colour, 'underline') : null,
       note: editable
         ? () => {
             const id = highlight(this.menuColours()[0]);
@@ -1055,7 +1075,7 @@ class FinallyAReaderPlugin extends Plugin {
       state.container.contains(selection.getRangeAt(0).commonAncestorContainer) &&
       pointInRange(selection.getRangeAt(0), e.clientX, e.clientY);
     if (onSelection) {
-      buttons.push(...selectionButtons(this.selectionActions(doc, (c) => this.addHighlightsFromSelection(state, c), () => selection.toString()), this.menuColours()));
+      buttons.push(...this.selectionButtonsFor(this.selectionActions(doc, (c, style) => this.addHighlightsFromSelection(state, c, style), () => selection.toString())));
     } else if (iconKind === 'note') {
       /* A note of its own, by its marker. */
       if (!doc.readOnly) {
@@ -1078,7 +1098,7 @@ class FinallyAReaderPlugin extends Plugin {
             this.commit(doc, 'removing a note');
           });
         }
-        add('trash-2', 'Remove highlight', () => this.deleteAnnotation(doc, highlightId));
+        add('trash-2', isUnderline(highlight) ? 'Remove underline' : 'Remove highlight', () => this.deleteAnnotation(doc, highlightId));
       }
     } else if (!doc.readOnly) {
       add('sticky-note', 'Add note', () => this.addStandaloneNote(state, e, pageEl));
@@ -1196,7 +1216,7 @@ class FinallyAReaderPlugin extends Plugin {
 
   /* ------------------------------------------------------------ highlights */
 
-  addHighlightsFromSelection(state, colour) {
+  addHighlightsFromSelection(state, colour, style) {
     const selection = windowOf(state.container).getSelection();
     if (!selection) return;
     /* A drag begun exactly on the seam between two runs of a PDF's text can
@@ -1262,17 +1282,21 @@ class FinallyAReaderPlugin extends Plugin {
     /* One highlight, however many pages it runs across, so that removing it
        removes the whole thing. */
     const id = uuid();
-    state.doc.data.highlights.push({
+    const highlight = {
       id,
       text,
       rects,
       /* Recorded per highlight, so changing the setting later recolours
          nothing that already exists. */
-      color: HEX_COLOR_RE.test(colour || '') ? colour : this.settings.highlightColor,
+      color: this.annotationColour(colour, style),
       note: '',
       createdAt: new Date().toISOString(),
-    });
-    this.commit(state.doc, 'adding a highlight');
+    };
+    /* An underline is a highlight drawn differently, so everything else a
+       highlight can do, it does too. */
+    if (style === 'underline') highlight.style = 'underline';
+    state.doc.data.highlights.push(highlight);
+    this.commit(state.doc, style === 'underline' ? 'adding an underline' : 'adding a highlight');
     return id;
   }
 
@@ -1563,7 +1587,7 @@ class FinallyAReaderPlugin extends Plugin {
     } else {
       doc.data.notes = doc.data.notes.filter((n) => n.id !== id);
     }
-    this.commit(doc, found.kind === 'highlight' ? 'removing a highlight' : 'removing a note');
+    this.commit(doc, found.kind === 'note' ? 'removing a note' : isUnderline(found.obj) ? 'removing an underline' : 'removing a highlight');
   }
 
   /* Right-clicking a bare part of a page. The note is made at once, empty,
@@ -1677,7 +1701,7 @@ class FinallyAReaderPlugin extends Plugin {
       layer.dataset.mpaKey = key;
 
       for (const { highlight, rect, color } of items.rects) {
-        const el = layer.createDiv({ cls: 'mpa-highlight' });
+        const el = layer.createDiv({ cls: isUnderline(highlight) ? ['mpa-highlight', 'is-underline'] : 'mpa-highlight' });
         el.dataset.highlightId = highlight.id;
         el.style.setProperty('--mpa-x', pct(rect.x));
         el.style.setProperty('--mpa-y', pct(rect.y));
@@ -1734,10 +1758,12 @@ class FinallyAReaderPlugin extends Plugin {
     if (!HEX_COLOR_RE.test(this.settings.highlightColor)) {
       this.settings.highlightColor = DEFAULT_SETTINGS.highlightColor;
     }
-    const palette = normalisePalette(this.settings, DEFAULT_SETTINGS);
-    this.settings.menuColours = palette.menu;
-    this.settings.spareColours = palette.spare;
-    this.settings.highlightColor = palette.menu[0];
+    for (const kind of Object.keys(PALETTES)) {
+      const palette = normalisePalette(this.settings, DEFAULT_SETTINGS, kind);
+      this.settings[PALETTES[kind].menu] = palette.menu;
+      this.settings[PALETTES[kind].spare] = palette.spare;
+    }
+    this.settings.highlightColor = this.settings.menuColours[0];
     this.settings.snapToWords = this.settings.snapToWords !== false;
     this.settings.rememberZoom = this.settings.rememberZoom !== false;
     this.settings.lookUp = this.settings.lookUp === true;
@@ -1783,20 +1809,28 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  /* The highlight colours as a row of swatches with a line in it: the menu's
+  /* A palette's colours as a row of swatches with a line in it: the menu's
      colours to its left, the spares to its right. Swatches are dragged to
      reorder or to cross the line; a click changes a colour; the cross on a
-     spare removes it; the plus adds one. */
-  drawPalette(row) {
+     spare removes it; the plus adds one. `kind` is 'highlight' or
+     'underline'. */
+  drawPalette(row, kind) {
     const plugin = this.plugin;
     const settings = plugin.settings;
+    const keys = PALETTES[kind];
+    const underline = kind === 'underline';
+    const menuOf = () => settings[keys.menu];
+    const spareOf = () => settings[keys.spare];
+    /* A colour can be both a highlight colour and an underline colour, but
+       not twice in one palette. */
+    const taken = (value) => menuOf().concat(spareOf()).includes(value);
     row.empty();
     const commit = async (lists) => {
-      settings.menuColours = lists.menu;
-      settings.spareColours = lists.spare;
-      settings.highlightColor = lists.menu[0];
+      settings[keys.menu] = lists.menu;
+      settings[keys.spare] = lists.spare;
+      if (!underline) settings.highlightColor = lists.menu[0];
       await plugin.saveSettings();
-      this.drawPalette(row);
+      this.drawPalette(row, kind);
     };
     /* Where a drop at x lands: before the first swatch whose middle is
        right of x, counting the line as a place in the row. */
@@ -1828,11 +1862,11 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
         const value = input.value.toLowerCase();
         /* A colour already in the palette is not taken twice; the swatch
            goes back to what it was. */
-        if (!HEX_COLOR_RE.test(value) || settings.menuColours.concat(settings.spareColours).includes(value)) {
-          this.drawPalette(row);
+        if (!HEX_COLOR_RE.test(value) || taken(value)) {
+          this.drawPalette(row, kind);
           return;
         }
-        const lists = { menu: settings.menuColours.slice(), spare: settings.spareColours.slice() };
+        const lists = { menu: menuOf().slice(), spare: spareOf().slice() };
         lists[list][index] = value;
         commit(lists);
       });
@@ -1841,9 +1875,9 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
         setIcon(remove, 'x');
         remove.addEventListener('click', (e) => {
           e.stopPropagation();
-          const spare = settings.spareColours.slice();
+          const spare = spareOf().slice();
           spare.splice(index, 1);
-          commit({ menu: settings.menuColours.slice(), spare });
+          commit({ menu: menuOf().slice(), spare });
         });
       }
       el.addEventListener('dragstart', (e) => {
@@ -1859,9 +1893,9 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
       });
     };
 
-    settings.menuColours.forEach((c, i) => swatch(c, 'menu', i));
+    menuOf().forEach((c, i) => swatch(c, 'menu', i));
     row.createDiv({ cls: 'mpa-palette-line', attr: { 'aria-label': 'Left of the line: in the right-click menu' } });
-    settings.spareColours.forEach((c, i) => swatch(c, 'spare', i));
+    spareOf().forEach((c, i) => swatch(c, 'spare', i));
 
     const add = row.createDiv({ cls: 'mpa-palette-add clickable-icon', attr: { 'aria-label': 'Add a colour' } });
     setIcon(add, 'plus');
@@ -1872,11 +1906,11 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
     });
     picker.addEventListener('change', () => {
       const value = picker.value.toLowerCase();
-      if (!HEX_COLOR_RE.test(value) || settings.menuColours.concat(settings.spareColours).includes(value)) {
-        this.drawPalette(row);
+      if (!HEX_COLOR_RE.test(value) || taken(value)) {
+        this.drawPalette(row, kind);
         return;
       }
-      commit({ menu: settings.menuColours.slice(), spare: settings.spareColours.concat(value) });
+      commit({ menu: menuOf().slice(), spare: spareOf().concat(value) });
     });
 
     /* The row's own listeners, added the first time only: drawing again
@@ -1884,9 +1918,9 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
     row.mpaDrop = (e) => {
       const from = row.mpaDragging;
       row.mpaDragging = null;
-      const lists = movePaletteColour(settings.menuColours, settings.spareColours, from, dropTarget(e.clientX));
+      const lists = movePaletteColour(menuOf(), spareOf(), from, dropTarget(e.clientX), underline);
       if (lists) commit(lists);
-      else this.drawPalette(row);
+      else this.drawPalette(row, kind);
     };
     if (!row.mpaWired) {
       row.mpaWired = true;
@@ -1930,7 +1964,17 @@ class FinallyAReaderSettingTab extends PluginSettingTab {
           'the row to reorder. Click a colour to change it. Existing highlights keep the colour they were made with.'
       );
     palette.settingEl.addClass('mpa-palette-setting');
-    this.drawPalette(palette.controlEl.createDiv({ cls: 'mpa-palette' }));
+    this.drawPalette(palette.controlEl.createDiv({ cls: 'mpa-palette' }), 'highlight');
+
+    const underlines = new Setting(containerEl)
+      .setName('Underline colours')
+      .setDesc(
+        'Colours to the left of the line are in the right-click menu, after the highlight colours, in that order. ' +
+          'Drag every colour across the line to take underlining out of the menu. Otherwise these work like the ' +
+          'highlight colours.'
+      );
+    underlines.settingEl.addClass('mpa-palette-setting');
+    this.drawPalette(underlines.controlEl.createDiv({ cls: 'mpa-palette' }), 'underline');
 
     const choice = (name, key, options) =>
       new Setting(containerEl)
@@ -2401,7 +2445,7 @@ class EpubView extends FileView {
       this.drawn.set(h.id, rects);
       for (const r of rects) {
         const el = d.createElement('div');
-        el.className = 'mpa-highlight';
+        el.className = isUnderline(h) ? 'mpa-highlight is-underline' : 'mpa-highlight';
         el.dataset.highlightId = h.id;
         el.style.setProperty('--mpa-x', px(r.left));
         el.style.setProperty('--mpa-y', px(r.top));
@@ -2628,7 +2672,7 @@ class EpubView extends FileView {
     const hit = onSelection ? null : this.hitAt(e.clientX, e.clientY);
     if (onSelection) {
       const text = selection.toString();
-      buttons.push(...selectionButtons(plugin.selectionActions(doc, (c) => this.highlightSelection(doc, c), () => text), plugin.menuColours()));
+      buttons.push(...plugin.selectionButtonsFor(plugin.selectionActions(doc, (c, style) => this.highlightSelection(doc, c, style), () => text)));
     } else if (hit && hit.kind === 'note') {
       if (!doc.readOnly) {
         add('sticky-note', 'Edit note', () => plugin.revealAnnotation(doc, hit.id, true));
@@ -2648,7 +2692,7 @@ class EpubView extends FileView {
             plugin.commit(doc, 'removing a note');
           });
         }
-        add('trash-2', 'Remove highlight', () => plugin.deleteAnnotation(doc, hit.id));
+        add('trash-2', found && isUnderline(found.obj) ? 'Remove underline' : 'Remove highlight', () => plugin.deleteAnnotation(doc, hit.id));
       }
     } else if (!doc.readOnly) {
       const caret = caretRangeAt(this.frame.contentDocument, e.clientX, e.clientY);
@@ -2672,7 +2716,7 @@ class EpubView extends FileView {
     const frameBox = this.frame.getBoundingClientRect();
     this.plugin.selectionBar.show(
       selectionEnd(selection.getRangeAt(0), frameBox),
-      this.plugin.selectionActions(doc, (c) => this.highlightSelection(doc, c), () => selection.toString()),
+      this.plugin.selectionActions(doc, (c, style) => this.highlightSelection(doc, c, style), () => selection.toString()),
       this.containerEl.ownerDocument
     );
   }
@@ -2687,7 +2731,7 @@ class EpubView extends FileView {
 
   /* The selection as a highlight, snapped to whole words unless that is
      turned off. Returns its id. */
-  highlightSelection(doc, colour) {
+  highlightSelection(doc, colour, style) {
     const win = this.frame.contentWindow;
     const selection = win.getSelection();
     if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
@@ -2717,13 +2761,14 @@ class EpubView extends FileView {
       id: uuid(),
       text,
       note: '',
-      color: HEX_COLOR_RE.test(colour || '') ? colour : this.plugin.settings.highlightColor,
+      color: this.plugin.annotationColour(colour, style),
       createdAt: new Date().toISOString(),
       epub: { start, end },
     };
+    if (style === 'underline') highlight.style = 'underline';
     doc.data.highlights.push(highlight);
     selection.removeAllRanges();
-    this.plugin.commit(doc, 'adding a highlight');
+    this.plugin.commit(doc, style === 'underline' ? 'adding an underline' : 'adding a highlight');
     return highlight.id;
   }
 
@@ -3435,6 +3480,13 @@ const EPUB_FRAME_CSS = `
   mix-blend-mode: multiply;
   pointer-events: none;
 }
+.mpa-highlight.is-underline {
+  box-sizing: border-box;
+  background-color: transparent;
+  border-bottom: 2px solid var(--mpa-color, #e53935);
+  opacity: 1;
+  mix-blend-mode: normal;
+}
 .mpa-note-icon {
   position: absolute;
   left: 1em;
@@ -3647,7 +3699,7 @@ class SelectionBar {
      selection's last line, or the point right-clicked. buttons: a list of
      { icon, label, run }, or the actions of a selection. */
   show(anchor, buttons, doc) {
-    const list = Array.isArray(buttons) ? buttons : selectionButtons(buttons, this.plugin.menuColours());
+    const list = Array.isArray(buttons) ? buttons : this.plugin.selectionButtonsFor(buttons);
     this.hide();
     const home = doc || document;
     const win = home.defaultView || window;
@@ -3692,15 +3744,27 @@ class SelectionBar {
   }
 }
 
-/* The highlight colours, made sound: hex colours only, none twice, and at
-   least one in the menu. Settings from before there was a palette carry
-   their one colour into the menu. */
-function normalisePalette(settings, defaults) {
+/* The settings that hold each palette's two lists. */
+const PALETTES = {
+  highlight: { menu: 'menuColours', spare: 'spareColours' },
+  underline: { menu: 'underlineMenuColours', spare: 'underlineSpareColours' },
+};
+
+/* A palette's colours, made sound: hex colours only, none twice, and at
+   least one in the highlight menu; the underline menu may be empty.
+   Settings from before there was a palette carry their one highlight colour
+   into the menu, and settings from before underlines get the default ones. */
+function normalisePalette(settings, defaults, kind) {
+  const keys = PALETTES[kind] || PALETTES.highlight;
+  const underline = keys === PALETTES.underline;
   const hex = (list) =>
     Array.isArray(list) ? list.filter((c) => typeof c === 'string' && HEX_COLOR_RE.test(c)).map((c) => expandHex(c).toLowerCase()) : null;
-  let menu = hex(settings.menuColours);
-  let spare = hex(settings.spareColours);
-  if (!menu) {
+  let menu = hex(settings[keys.menu]);
+  let spare = hex(settings[keys.spare]);
+  if (!menu && underline) {
+    menu = defaults[keys.menu].slice();
+    spare = spare || defaults[keys.spare].slice();
+  } else if (!menu) {
     menu = [HEX_COLOR_RE.test(settings.highlightColor || '') ? expandHex(settings.highlightColor).toLowerCase() : defaults.menuColours[0]];
     spare = defaults.spareColours.filter((c) => !menu.includes(c));
   }
@@ -3708,15 +3772,15 @@ function normalisePalette(settings, defaults) {
   const once = (c) => !seen.has(c) && seen.add(c);
   menu = menu.filter(once);
   spare = (spare || []).filter(once);
-  if (!menu.length) menu = spare.length ? [spare.shift()] : [defaults.menuColours[0]];
+  if (!menu.length && !underline) menu = spare.length ? [spare.shift()] : [defaults.menuColours[0]];
   return { menu, spare };
 }
 
 /* Moves a colour within or between the menu and the spares, as dragging it
    does: `from` and `to` are { list: 'menu' | 'spare', index }, where a
    `to` index counts the colours already there. Returns the new lists, or
-   null if the menu would be left empty. */
-function movePaletteColour(menu, spare, from, to) {
+   null if the menu would be left empty and that is not allowed. */
+function movePaletteColour(menu, spare, from, to, allowEmpty) {
   const lists = { menu: menu.slice(), spare: spare.slice() };
   const source = lists[from.list];
   if (!source || from.index < 0 || from.index >= source.length) return null;
@@ -3726,7 +3790,7 @@ function movePaletteColour(menu, spare, from, to) {
   let index = to.index;
   if (from.list === to.list && from.index < to.index) index--;
   target.splice(Math.max(0, Math.min(index, target.length)), 0, colour);
-  if (!lists.menu.length) return null;
+  if (!lists.menu.length && !allowEmpty) return null;
   return lists;
 }
 
@@ -3783,10 +3847,11 @@ function pointInRange(range, x, y) {
   );
 }
 
-/* The buttons for a selection: a highlighter for each colour in the menu,
-   then Add note and Copy. One colour is just "Highlight"; with more, each
-   is named, "Highlight green". */
-function selectionButtons(actions, colours) {
+/* The buttons for a selection: a highlighter for each colour in the menu, an
+   underliner for each underline colour, then Add note and Copy. One colour is
+   just "Highlight"; with more, each is named, "Highlight green". Underlines
+   are named the same way. */
+function selectionButtons(actions, colours, underlineColours) {
   const out = [];
   const list = colours && colours.length ? colours : [null];
   if (actions.highlight) {
@@ -3799,9 +3864,32 @@ function selectionButtons(actions, colours) {
       });
     }
   }
+  const lines = underlineColours || [];
+  if (actions.underline) {
+    for (const colour of lines) {
+      out.push({
+        icon: 'underline',
+        label: lines.length > 1 ? `Underline ${colourName(colour)}` : 'Underline',
+        run: () => actions.underline(colour),
+        colour,
+      });
+    }
+  }
   if (actions.note) out.push({ icon: 'sticky-note', label: 'Add note', run: actions.note });
   out.push({ icon: 'copy', label: 'Copy', run: actions.copy });
   return out;
+}
+
+/* Whether a highlight is drawn as an underline. */
+function isUnderline(highlight) {
+  return !!highlight && highlight.style === 'underline';
+}
+
+/* What deleting an annotation is called: a highlight, an underline or a
+   note. Takes a sidebar item or a found annotation, { kind, obj }. */
+function deleteLabel(item) {
+  if (item.kind === 'note') return 'Delete note';
+  return isUnderline(item.obj) ? 'Delete underline' : 'Delete highlight';
 }
 
 /* The word under a point, as a range, or null where there is none. Our own
@@ -4185,7 +4273,7 @@ class AnnotationsView extends ItemView {
     /* Deleting is one click: Cmd+Z brings it back. */
     const remove = head.createDiv({
       cls: 'mpa-card-delete clickable-icon',
-      attr: { 'aria-label': item.kind === 'highlight' ? 'Delete highlight' : 'Delete note' },
+      attr: { 'aria-label': deleteLabel(item) },
     });
     setIcon(remove, 'trash-2');
     remove.addEventListener('click', (e) => {
@@ -4225,6 +4313,7 @@ class AnnotationsView extends ItemView {
     const settings = this.plugin.settings;
     const color = HEX_COLOR_RE.test(item.obj.color || '') ? item.obj.color : settings.highlightColor;
     card.el.style.setProperty('--mpa-color', color);
+    card.el.toggleClass('is-underline', isUnderline(item.obj));
     card.el.toggleClass('is-selected', this.selectedId === card.id);
 
     let quoteChanged = false;
@@ -4331,7 +4420,7 @@ class AnnotationsView extends ItemView {
 
   openMenu(card, e) {
     const buttons = [
-      { icon: 'trash-2', label: card.kind === 'highlight' ? 'Delete highlight' : 'Delete note', run: () => this.plugin.deleteAnnotation(card.doc, card.id) },
+      { icon: 'trash-2', label: deleteLabel(findAnnotation(card.doc.data, card.id) || card), run: () => this.plugin.deleteAnnotation(card.doc, card.id) },
     ];
     this.plugin.selectionBar.show({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }, buttons, this.containerEl.ownerDocument);
   }
