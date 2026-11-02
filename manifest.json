@@ -1,7 +1,7 @@
 {
   "id": "finally-a-reader",
   "name": "Finally A Reader",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "minAppVersion": "1.14.4",
   "description": "Read, highlight, and annotate PDFs and EPUBs with no learning curve, a clean layout, a sidebar annotation tracker, and one click to turn annotations into Markdown.",
   "author": "david-fcp",
