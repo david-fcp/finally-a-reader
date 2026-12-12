@@ -288,8 +288,16 @@
 /* Named through the book's own tab, so it outranks the padding and
    scrolling Obsidian gives every tab's content. */
 .workspace-leaf-content[data-type="mpa-epub"] > .view-content.mpa-epub {
+  position: relative;
   padding: 0;
   overflow: hidden;
+}
+
+/* Cmd+F's bar, a PDF's own, lies across the top of the tab, and the book
+   moves down out of its way while it is open, as a PDF's pages do. */
+.mpa-epub.mpa-find-open > .mpa-epub-frame {
+  margin-top: var(--findbar-height);
+  height: calc(100% - var(--findbar-height));
 }
 
 .mpa-epub-frame {

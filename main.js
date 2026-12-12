@@ -27,6 +27,9 @@ const {
   normalizePath,
   ItemView,
   FileView,
+  Scope,
+  SearchComponent,
+  setTooltip,
 } = require('obsidian');
 
 const DEFAULT_SETTINGS = {
@@ -2073,10 +2076,23 @@ class EpubView extends FileView {
     this.drawn = new Map();
     this.ranges = new Map();
     this.preview = null;
+    /* Keys for this tab alone, such as Cmd+G while the find bar is open:
+       Obsidian offers a key to the active tab's scope first. */
+    this.scope = new Scope(this.app.scope);
+    /** @type {BookFind | null} made the first time Cmd+F is pressed */
+    this.find = null;
   }
 
   getViewType() {
     return EPUB_VIEW_TYPE;
+  }
+
+  /* Obsidian's "Search current file" (Cmd+F) calls this on the tab in front
+     when it has it, as it does on a PDF's. The bar is the same as a PDF's. */
+  showSearch() {
+    if (!this.frame) return;
+    if (!this.find) this.find = new BookFind(this);
+    this.find.showSearch();
   }
 
   getDisplayText() {
@@ -2143,6 +2159,8 @@ class EpubView extends FileView {
   /* Lets go of the book shown. Not named close(): that is the view's own,
      which Obsidian calls to unload it when its tab is closed. */
   releaseBook() {
+    if (this.find) this.find.destroy();
+    this.find = null;
     this.hidePreview();
     if (this.resizeObserver) this.resizeObserver.disconnect();
     this.resizeObserver = null;
@@ -2534,7 +2552,8 @@ class EpubView extends FileView {
       this.hidePreview();
       plugin.selectionBar.hide();
       plugin.onKeyDown(e);
-      if (e.defaultPrevented || !(e.metaKey || e.ctrlKey || e.altKey || e.key === 'Escape')) return;
+      const finding = e.key === 'F3' && !!this.find && this.find.opened;
+      if (e.defaultPrevented || !(e.metaKey || e.ctrlKey || e.altKey || e.key === 'Escape' || finding)) return;
       /* Copying, cutting, pasting and selecting all belong to the book's text. */
       if ((e.metaKey || e.ctrlKey) && !e.altKey && ['c', 'x', 'v', 'a'].includes((e.key || '').toLowerCase())) return;
       /* The keyboard moves from the book to its view first. A palette or
@@ -2545,7 +2564,8 @@ class EpubView extends FileView {
       this.contentEl.focus({ preventScroll: true });
       /* Keys pressed in the book never reach Obsidian's own window, where its
          hotkeys listen, so a copy is passed on: Cmd+P and the rest work while
-         reading, and Esc closes an open menu. */
+         reading, Esc closes an open menu or the find bar, and while the find
+         bar is open F3 finds the next match. */
       const copy = new KeyboardEvent('keydown', {
         key: e.key,
         code: e.code,
@@ -2885,6 +2905,569 @@ class EpubView extends FileView {
     el.style.top = `${at.top}px`;
     this.preview.el = el;
   }
+}
+
+/* ------------------------------------------------------ finding in a book */
+
+const FIND_SETTINGS_KEY = 'epub-find-settings';
+/* Past this many matches the count says "over", as a PDF's does. */
+const FIND_COUNT_LIMIT = 1000;
+/* Left out of a search: what is never shown, and (in textIndex) the small
+   reading printed over a word, ruby's rt and rp, which would split the word
+   it belongs to. */
+const FIND_SKIP = new Set(['style', 'script', 'noscript', 'template', 'title']);
+/* Displays that keep an element in the line it sits in. Any other, such as a
+   paragraph's, a list item's, a table cell's or a verse line's
+   display: block, starts a run of words of its own, kept apart by a space
+   when the book's text is searched, so a search never joins the end of one
+   line or paragraph to the start of the next. */
+const FIND_INLINE = new Set(['inline', 'inline-block', 'inline-flex', 'inline-grid', 'inline-table', 'contents', 'ruby', 'ruby-base', 'ruby-text']);
+
+/* Cmd+F in a book: the bar Obsidian shows on a PDF, made of the same parts
+   with the same classes, so it looks and behaves the same: a search box with
+   Match case, the count, previous and next, the settings (Highlight all,
+   Match diacritics, Whole words) and Close. Matches are painted with the
+   browser's highlight API, which follows the text as it reflows. */
+class BookFind {
+  /** @param {EpubView} view */
+  constructor(view) {
+    this.view = view;
+    this.opened = false;
+    this.settings = { highlightAll: false, caseSensitive: false, matchDiacritics: false, entireWord: false };
+    const saved = view.app.loadLocalStorage(FIND_SETTINGS_KEY);
+    if (saved && typeof saved === 'object') {
+      for (const k of Object.keys(this.settings)) if (typeof saved[k] === 'boolean') this.settings[k] = saved[k];
+    }
+    /** @type {any[]} keys registered on the tab's scope while the bar is open */
+    this.keys = [];
+    /** the book's text, per chapter, read on the first search */
+    this.index = null;
+    this.indexStale = false;
+    this.folded = null;
+    this.foldedFor = '';
+    /** @type {{section: number, start: number, end: number, range?: Range | null}[]} */
+    this.matches = [];
+    this.current = -1;
+    this.searched = null;
+    this.runSoon = debounce(() => this.run(), 250, true);
+    /* A press anywhere but the settings puts them away; a press in the book
+       arrives as the copy the book passes on. */
+    this.pressedOutside = (e) => {
+      if (isNode(e.target) && (this.settingsEl.contains(e.target) || this.settingsToggleEl.contains(e.target))) return;
+      this.toggleSettings(false);
+    };
+    this.build();
+  }
+
+  build() {
+    const s = this.settings;
+    this.barEl = this.view.contentEl.createDiv('pdf-findbar pdf-toolbar mod-hidden');
+    const wrap = this.barEl.createDiv('pdf-search-wrapper');
+    const message = wrap.createDiv({ cls: 'pdf-findbar-message', attr: { 'aria-live': 'polite' } });
+    this.countEl = message.createSpan('pdf-toolbar-label pdf-find-results-count');
+
+    const search = (this.search = new SearchComponent(wrap));
+    search.setPlaceholder('Search...').setClass('global-search-input-container');
+    search.onChange(() => this.runSoon());
+    setTooltip(search.clearButtonEl, 'Clear search');
+    const matchCase = search.containerEl.createDiv('input-right-decorator clickable-icon');
+    setTooltip(matchCase, 'Match case');
+    setIcon(matchCase, 'uppercase-lowercase-a');
+    matchCase.toggleClass('is-active', s.caseSensitive);
+    matchCase.addEventListener('click', () => {
+      s.caseSensitive = !s.caseSensitive;
+      matchCase.toggleClass('is-active', s.caseSensitive);
+      this.saveSettings();
+      this.run();
+    });
+    search.inputEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      e.preventDefault();
+      this.again(e.shiftKey);
+    });
+
+    const mac = Platform.isMacOS;
+    const previous = wrap.createEl('button', { cls: 'pdf-toolbar-button clickable-icon' });
+    setIcon(previous, 'lucide-arrow-up');
+    setTooltip(previous, mac ? '⌘ ⇧ G' : 'Shift F3', { placement: 'top' });
+    previous.addEventListener('click', () => this.again(true));
+    const next = wrap.createEl('button', { cls: 'pdf-toolbar-button clickable-icon' });
+    setIcon(next, 'lucide-arrow-down');
+    setTooltip(next, mac ? '⌘ G' : 'F3', { placement: 'top' });
+    next.addEventListener('click', () => this.again(false));
+
+    this.settingsToggleEl = wrap.createDiv('clickable-icon pdf-findbar-settings-btn');
+    setTooltip(this.settingsToggleEl, 'Search settings');
+    setIcon(this.settingsToggleEl, 'lucide-sliders-horizontal');
+    this.settingsToggleEl.addEventListener('click', () => this.toggleSettings());
+    wrap.createDiv('pdf-toolbar-divider');
+    const close = wrap.createDiv('clickable-icon');
+    setTooltip(close, 'Close');
+    setIcon(close, 'lucide-x');
+    close.addEventListener('click', () => this.close());
+
+    this.settingsEl = this.view.contentEl.createDiv('pdf-findbar-settings');
+    this.settingsEl.detach();
+    const option = (name, key) =>
+      new Setting(this.settingsEl)
+        .setName(name)
+        .setClass('mod-toggle')
+        .addToggle((toggle) => {
+          toggle.toggleEl.addClass('mod-small');
+          toggle.setValue(s[key]).onChange((on) => {
+            s[key] = on;
+            this.saveSettings();
+            /* Highlight all changes only what is painted. */
+            if (key === 'highlightAll') this.paint();
+            else this.run();
+          });
+        });
+    option('Highlight all', 'highlightAll');
+    option('Match diacritics', 'matchDiacritics');
+    option('Whole words', 'entireWord');
+  }
+
+  saveSettings() {
+    this.view.app.saveLocalStorage(FIND_SETTINGS_KEY, this.settings);
+  }
+
+  /* As on a PDF: Cmd+F opens the bar, puts the cursor back in it if it is
+     open but elsewhere, and closes it from inside it. */
+  showSearch() {
+    const input = this.search.inputEl;
+    if (this.opened && input.doc.activeElement !== input) this.selectInput();
+    else if (this.opened) this.close();
+    else this.open();
+  }
+
+  selectInput() {
+    this.search.inputEl.focus();
+    this.search.inputEl.select();
+  }
+
+  open() {
+    if (!this.opened) {
+      this.opened = true;
+      this.barEl.removeClass('mod-hidden');
+      const content = this.view.contentEl;
+      content.addClass('mpa-find-open');
+      content.setCssProps({ '--findbar-height': `${this.barEl.clientHeight}px` });
+      const scope = this.view.scope;
+      const go = (back) => () => {
+        this.again(back);
+        /* Pressed in the book, the key leaves the keyboard with the tab;
+           it goes back to the book, where the arrow keys scroll it. */
+        if (this.view.frame && content.doc.activeElement === content) this.view.frame.contentWindow.focus();
+        return false;
+      };
+      this.keys = [
+        scope.register([], 'F3', go(false)),
+        scope.register(['Mod'], 'G', go(false)),
+        scope.register(['Shift'], 'F3', go(true)),
+        scope.register(['Mod', 'Shift'], 'G', go(true)),
+        scope.register([], 'Escape', () => {
+          this.close();
+          return false;
+        }),
+      ];
+      /* Reopened on words already typed: their matches come back. */
+      this.searched = null;
+      if (this.search.getValue()) this.run();
+    }
+    this.selectInput();
+  }
+
+  close(refocus = true) {
+    if (!this.opened) return;
+    this.opened = false;
+    this.runSoon.cancel();
+    /* Also when the key came from the book, which hands the keyboard to the
+       tab before passing a key on. */
+    const active = this.barEl.doc.activeElement;
+    const hadFocus = this.barEl.contains(active) || this.settingsEl.contains(active) || active === this.view.contentEl;
+    this.barEl.addClass('mod-hidden');
+    const content = this.view.contentEl;
+    content.removeClass('mpa-find-open');
+    content.setCssProps({ '--findbar-height': '' });
+    for (const key of this.keys) this.view.scope.unregister(key);
+    this.keys = [];
+    this.toggleSettings(false);
+    this.paint();
+    /* The keyboard goes back to the book, where the arrow keys scroll it. */
+    if (refocus && hadFocus && this.view.frame) this.view.frame.contentWindow.focus();
+  }
+
+  destroy() {
+    this.close(false);
+    this.barEl.detach();
+    this.settingsEl.detach();
+  }
+
+  toggleSettings(show) {
+    const { settingsToggleEl: button, settingsEl: el } = this;
+    const win = this.barEl.win;
+    if (show === false || el.isConnected) {
+      button.removeClass('is-active');
+      win.removeEventListener('mousedown', this.pressedOutside, true);
+      el.detach();
+      return;
+    }
+    button.addClass('is-active');
+    el.setCssProps({ top: `${button.offsetTop + button.clientHeight + 6}px`, left: `${button.offsetLeft + button.clientWidth}px` });
+    this.view.contentEl.append(el);
+    win.addEventListener('mousedown', this.pressedOutside, true);
+  }
+
+  /* Searches from the top of the window, unless nothing has changed since
+     the last search, as when Enter has run it before the pause after typing
+     was over. */
+  run() {
+    const query = this.search.getValue();
+    const s = this.settings;
+    const key = JSON.stringify([query, s.caseSensitive, s.matchDiacritics, s.entireWord]);
+    if (key === this.searched) return;
+    this.searched = key;
+    this.matches = query && this.view.frame ? this.findAll(query) : [];
+    this.current = this.matches.length ? this.firstFromTop() : -1;
+    this.show(true);
+  }
+
+  /* The next match, or the one before. Words typed since the last search
+     are searched for first, and that search finds the first match. */
+  again(back) {
+    this.runSoon.cancel();
+    const before = this.searched;
+    this.run();
+    if (this.searched !== before) return;
+    const n = this.matches.length;
+    if (!n) return;
+    this.current = (this.current + (back ? n - 1 : 1)) % n;
+    this.show(true);
+  }
+
+  findAll(query) {
+    const index = this.textIndex();
+    const s = this.settings;
+    const key = `${s.caseSensitive} ${s.matchDiacritics}`;
+    if (this.foldedFor !== key) {
+      this.folded = index.map((chapter) => foldForFind(chapter.text, s));
+      this.foldedFor = key;
+    }
+    return findMatches(this.folded, query, s);
+  }
+
+  /* The book's text, chapter by chapter, as it reads: what is hidden, and the
+     text of a style element, is left out, and the text nodes are kept so a
+     match can be found again in the page. */
+  textIndex() {
+    if (this.index && !this.indexStale) return this.index;
+    const d = this.view.frame.contentDocument;
+    const win = d.defaultView;
+    /* Only while the book is laid out can what is hidden be told apart; the
+       text read otherwise is read again for the next search. */
+    const check = !!(d.body && typeof d.body.checkVisibility === 'function' && d.body.checkVisibility());
+    const shown = new Map();
+    const visible = (el) => {
+      if (!check) return true;
+      let v = shown.get(el);
+      if (v === undefined) {
+        /* display: contents has no box of its own, only its contents do. */
+        v = el.checkVisibility() || (win.getComputedStyle(el).display === 'contents' && (!el.parentElement || visible(el.parentElement)));
+        shown.set(el, v);
+      }
+      return v;
+    };
+    /* The element whose run of words a text belongs to: the nearest one up
+       whose display is not inline. A floated letter, such as a drop capital,
+       stays part of its word. */
+    const blocks = new Map();
+    const blockOf = (el, section) => {
+      const seen = [];
+      let block = section;
+      for (let e = el; e && e !== section; e = e.parentElement) {
+        const known = blocks.get(e);
+        if (known) {
+          block = known;
+          break;
+        }
+        seen.push(e);
+        const style = win.getComputedStyle(e);
+        if (style.float === 'none' && !FIND_INLINE.has(style.display)) {
+          block = e;
+          break;
+        }
+      }
+      for (const e of seen) blocks.set(e, block);
+      return block;
+    };
+    this.index = this.view.sections.map((section) => {
+      let text = '';
+      const nodes = [];
+      let block = null;
+      const walker = d.createTreeWalker(section, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeType === 1) {
+          if (node.localName === 'br') text += '\n';
+          continue;
+        }
+        const parent = node.parentElement;
+        if (!parent || !node.nodeValue || parent.closest('rt, rp') || FIND_SKIP.has(parent.localName) || !visible(parent)) continue;
+        const own = blockOf(parent, section);
+        if (block && own !== block) text += '\n';
+        block = own;
+        nodes.push({ node, start: text.length });
+        text += node.nodeValue;
+      }
+      return { text, nodes };
+    });
+    this.indexStale = !check;
+    /* The text compared with what is typed is made again from the new text. */
+    this.foldedFor = '';
+    return this.index;
+  }
+
+  /* A match's place in the page, worked out when first needed. */
+  rangeOf(match) {
+    if (match.range !== undefined) return match.range;
+    const nodes = this.index[match.section].nodes;
+    let range = null;
+    let a = Math.max(0, lastNodeFrom(nodes, match.start, false));
+    const b = lastNodeFrom(nodes, match.end, true);
+    if (nodes.length && b !== -1) {
+      let startOffset = match.start - nodes[a].start;
+      /* A match that starts on the space put between two blocks starts at
+         the next one. */
+      if (startOffset >= nodes[a].node.nodeValue.length && a + 1 < nodes.length) {
+        a += 1;
+        startOffset = 0;
+      }
+      const end = nodes[b];
+      range = this.view.frame.contentDocument.createRange();
+      try {
+        range.setStart(nodes[a].node, Math.max(0, startOffset));
+        range.setEnd(end.node, Math.min(match.end - end.start, end.node.nodeValue.length));
+      } catch (e) {
+        range = null;
+      }
+      if (range && range.collapsed) range = null;
+    }
+    match.range = range;
+    return range;
+  }
+
+  /* The first match not wholly above the top of the window, or the first in
+     the book if there is none below. The chapters stand one below the next,
+     so in reading order the matches only go down the page. */
+  firstFromTop() {
+    let lo = 0;
+    let hi = this.matches.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const range = this.rangeOf(this.matches[mid]);
+      if (range && range.getBoundingClientRect().bottom <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < this.matches.length ? lo : 0;
+  }
+
+  show(reveal) {
+    const query = this.search.getValue();
+    const total = this.matches.length;
+    const notFound = !!query.trim() && total === 0;
+    this.search.containerEl.toggleClass('mod-not-found', notFound);
+    this.search.inputEl.setAttribute('aria-invalid', String(notFound));
+    this.countEl.textContent = findCountText(this.current + 1, total);
+    this.paint();
+    if (reveal && this.current >= 0) this.reveal(this.rangeOf(this.matches[this.current]));
+  }
+
+  /* The match in hand in the accent colour, and with Highlight all the
+     others in yellow, as on a PDF. Up to the count's limit of them, around
+     the one in hand: a single letter can match all through a book. */
+  paint() {
+    const frame = this.view.frame;
+    const win = frame && frame.contentWindow;
+    if (!win) return;
+    const registry = win.CSS && win.CSS.highlights;
+    const now = this.opened && this.current >= 0 ? this.rangeOf(this.matches[this.current]) : null;
+    if (!registry || typeof win.Highlight !== 'function') {
+      /* Without the highlight API, the match in hand is selected instead. */
+      if (now) {
+        const selection = win.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(now);
+      }
+      return;
+    }
+    registry.delete('mpa-find');
+    registry.delete('mpa-find-current');
+    if (!now) return;
+    registry.set('mpa-find-current', new win.Highlight(now));
+    if (!this.settings.highlightAll) return;
+    const from = Math.max(0, Math.min(this.current - FIND_COUNT_LIMIT / 2, this.matches.length - FIND_COUNT_LIMIT));
+    const to = Math.min(this.matches.length, from + FIND_COUNT_LIMIT);
+    const others = [];
+    for (let i = from; i < to; i++) {
+      if (i === this.current) continue;
+      const range = this.rangeOf(this.matches[i]);
+      if (range) others.push(range);
+    }
+    if (others.length) registry.set('mpa-find', new win.Highlight(...others));
+  }
+
+  /* Scrolls the match in hand into view, if it is out of it. */
+  reveal(range) {
+    if (!range || !this.view.frame) return;
+    const rect = range.getClientRects()[0] || range.getBoundingClientRect();
+    const win = this.view.frame.contentWindow;
+    if (rect.top < 0 || rect.bottom > win.innerHeight) this.view.scrollToRect(rect, 0.3);
+    if (rect.left < 0 || rect.right > win.innerWidth) win.scrollBy(rect.left - win.innerWidth / 3, 0);
+  }
+}
+
+/* The last of a chapter's text nodes that starts at or before an offset, or
+   strictly before it when looking for where a match ends. */
+function lastNodeFrom(nodes, offset, strictly) {
+  let lo = 0;
+  let hi = nodes.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const start = nodes[mid].start;
+    if (strictly ? start < offset : start <= offset) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+/* Text made comparable with what was typed: each run of whitespace becomes
+   one space, letters are folded to lower case unless case is to match, and
+   accents are dropped unless they are to match. A letter and the accents
+   after it are taken as one, so an accented letter typed or stored either
+   way (é, or e and a combining accent) compares the same. starts[k] and
+   ends[k] are where the kth character came from in the original. */
+function foldForFind(text, options) {
+  let out = '';
+  const starts = [];
+  const ends = [];
+  let space = false;
+  const n = text.length;
+  for (let i = 0; i < n; ) {
+    const code = text.charCodeAt(i);
+    /* Plain ASCII with no accent after it, most of most books, the quick way. */
+    if (code < 0x80 && (i + 1 >= n || text.charCodeAt(i + 1) < 0x300)) {
+      if (code === 32 || (code >= 9 && code <= 13)) {
+        if (space) {
+          ends[ends.length - 1] = i + 1;
+        } else {
+          out += ' ';
+          starts.push(i);
+          ends.push(i + 1);
+        }
+        space = true;
+      } else {
+        space = false;
+        out += !options.caseSensitive && code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : text[i];
+        starts.push(i);
+        ends.push(i + 1);
+      }
+      i += 1;
+      continue;
+    }
+    const ch = String.fromCodePoint(text.codePointAt(i));
+    let next = i + ch.length;
+    if (FIND_INVISIBLE.test(ch)) {
+      /* It goes with the character before it. */
+      if (ends.length) ends[ends.length - 1] = next;
+    } else if (/\s/.test(ch)) {
+      if (space) {
+        ends[ends.length - 1] = next;
+      } else {
+        out += ' ';
+        starts.push(i);
+        ends.push(next);
+      }
+      space = true;
+    } else {
+      space = false;
+      let cluster = ch;
+      while (next < n) {
+        const mark = String.fromCodePoint(text.codePointAt(next));
+        if (!FIND_MARK.test(mark)) break;
+        cluster += mark;
+        next += mark.length;
+      }
+      /* Composed again after the accents go, so a Korean syllable stays one. */
+      let folded = options.matchDiacritics ? cluster.normalize('NFC') : cluster.normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC');
+      /* Greek's final sigma is a small sigma too. */
+      if (!options.caseSensitive) folded = folded.toLowerCase().replace(/ς/g, 'σ');
+      if (!folded) {
+        /* An accent on its own goes with the letter before it. */
+        if (ends.length) ends[ends.length - 1] = next;
+      } else {
+        for (let k = 0; k < folded.length; k++) {
+          starts.push(i);
+          ends.push(next);
+        }
+        out += folded;
+      }
+    }
+    i = next;
+  }
+  return { text: out, starts, ends };
+}
+
+const FIND_WORD_CHAR = /[\p{L}\p{N}_]/u;
+/* Format characters such as a soft hyphen, a zero-width space or joiner, or
+   a direction mark: not there to the reader. */
+const FIND_INVISIBLE = /^\p{Cf}$/u;
+const FIND_MARK = /^\p{M}$/u;
+
+/* The character just before a place in a text, whole when it is one of the
+   rarer ones stored as two halves (a surrogate pair). */
+function findCharBefore(text, at) {
+  const low = text.charCodeAt(at - 1);
+  const from = low >= 0xdc00 && low <= 0xdfff && at >= 2 ? at - 2 : at - 1;
+  return String.fromCodePoint(text.codePointAt(from));
+}
+
+/* Every place the query occurs in each chapter's folded text, in reading
+   order, as offsets into the chapter's original text. */
+function findMatches(folded, query, options) {
+  const q = foldForFind(query, options).text;
+  if (!q.trim()) return [];
+  const edge = (text, at) =>
+    at <= 0 ||
+    at >= text.length ||
+    !FIND_WORD_CHAR.test(findCharBefore(text, at)) ||
+    !FIND_WORD_CHAR.test(String.fromCodePoint(text.codePointAt(at)));
+  const found = [];
+  folded.forEach((chapter, section) => {
+    const text = chapter.text;
+    let at = text.indexOf(q);
+    while (at !== -1) {
+      const end = at + q.length;
+      if (!options.entireWord || (edge(text, at) && edge(text, end))) {
+        found.push({ section, start: chapter.starts[at], end: chapter.ends[end - 1] });
+        at = text.indexOf(q, end);
+      } else {
+        at = text.indexOf(q, at + 1);
+      }
+    }
+  });
+  return found;
+}
+
+/* The count beside the search box, worded as on a PDF. */
+function findCountText(current, total) {
+  if (total <= 0) return '';
+  if (total > FIND_COUNT_LIMIT) return `${current} of over ${FIND_COUNT_LIMIT.toLocaleString('en-US')} matches`;
+  return total > 1 ? `${current} of ${total} matches` : `${current} of ${total} match`;
 }
 
 /* What a footnote preview shows for the place a link leads to: the element
@@ -3487,6 +4070,10 @@ body {
 img, svg, video { max-width: 100%; height: auto; }
 a { color: {{text-accent|#2878c8}}; }
 ::selection { background: {{text-selection|rgba(40,120,200,0.25)}}; }
+/* Find's matches, coloured and as faint as a PDF's: its text layer draws
+   them at a fifth of their strength. */
+::highlight(mpa-find) { background-color: color-mix(in srgb, {{color-yellow|#e0ac00}} 20%, transparent); }
+::highlight(mpa-find-current) { background-color: color-mix(in srgb, {{color-accent|#8a5cf5}} 20%, transparent); }
 .mpa-section + .mpa-section { margin-top: 3em; }
 .mpa-epub-footnote {
   background: {{background-primary|#fff}};

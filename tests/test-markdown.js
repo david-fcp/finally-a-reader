@@ -77,7 +77,8 @@ m._compile(
     "searchWords,wordMatches,editDistance,matchesQuery,destPoint,footnoteRegion," +
     "resolveBookPath,drmProtected,snapOffset,findQuote,validTextSize,readZip,uprightPage,findQuoteAcross,scopeCss,cssRules,scopeSelectorList," +
     "normalisePalette,movePaletteColour,colourName,selectionButtons,isUnderline,deleteLabel,PALETTES," +
-    "validZoom,pdfViewerOf,pruneZooms,placeBox,clampToViewport,sanitiseAnnotations,sidecarPathFor};\n",
+    "validZoom,pdfViewerOf,pruneZooms,placeBox,clampToViewport,sanitiseAnnotations,sidecarPathFor," +
+    "foldForFind,findMatches,findCountText};\n",
   P
 );
 const PluginClass = m.exports;
@@ -2255,6 +2256,37 @@ console.log("\n--- clampToViewport");
     eq("a file that is not an object at all is empty", T.sanitiseAnnotations(null), { highlights: [], notes: [] });
     const kept = T.sanitiseAnnotations({ highlights: [{ id: "k", text: "t", note: "", rects: [], mine: { a: 1 } }], notes: [] });
     eq("anything else an annotation carries is kept", kept.highlights[0].mine, { a: 1 });
+  }
+
+  console.log("\n--- finding words in a book (Cmd+F)");
+  {
+    const options = (o) => Object.assign({ caseSensitive: false, matchDiacritics: false, entireWord: false }, o || {});
+    /* Each match as [chapter, the original words it covers]. */
+    const find = (texts, query, o) =>
+      T.findMatches(texts.map((t) => T.foldForFind(t, options(o))), query, options(o)).map((m) => [m.section, texts[m.section].slice(m.start, m.end)]);
+    const ACUTE = String.fromCharCode(0x301);
+    const SOFT_HYPHEN = String.fromCharCode(0xad);
+    eq("every match, in reading order, chapter by chapter", find(["one two one", "one"], "one"), [[0, "one"], [0, "one"], [1, "one"]]);
+    eq("case is ignored unless it is to match", [find(["One one"], "one").length, find(["One one"], "one", { caseSensitive: true }).length], [2, 1]);
+    eq("accents are ignored unless they are to match", [find(["café cafe"], "cafe").length, find(["café cafe"], "cafe", { matchDiacritics: true }).length], [2, 1]);
+    eq("a match takes the accent written after its last letter", find([`cafe${ACUTE} au lait`], "cafe"), [[0, `cafe${ACUTE}`]]);
+    eq("any run of whitespace matches one space", find(["a  line\n  break"], "line break"), [[0, "line\n  break"]]);
+    eq("a soft hyphen is not in the way", find([`hy${SOFT_HYPHEN}phen`], "hyphen"), [[0, `hy${SOFT_HYPHEN}phen`]]);
+    eq("whole words only, when asked", [find(["cat category cat."], "cat").length, find(["cat category cat."], "cat", { entireWord: true }).length], [3, 2]);
+    eq("a whole word after a part of one is still found", find(["cats cat"], "cat", { entireWord: true }), [[0, "cat"]]);
+    eq("nothing typed, or only spaces, finds nothing", [find(["a b"], "").length, find(["a b"], "  ").length], [0, 0]);
+    eq("matches do not overlap", find(["aaaa"], "aa").length, 2);
+    eq(
+      "with accents to match, an accent typed either way is the same accent, and a letter without it is not",
+      [find([`cafe${ACUTE} café`], "café", { matchDiacritics: true }).length, find([`cafe${ACUTE}`], "cafe", { matchDiacritics: true }).length],
+      [2, 0]
+    );
+    const HAN = String.fromCharCode(0xd55c);
+    const HA = String.fromCharCode(0xd558);
+    eq("a Korean syllable is not split into its letters", [find([HAN], HA).length, find([HAN + HA], HAN).length], [0, 1]);
+    eq("Greek's final sigma matches a capital or small sigma", find(["ΟΔΟΣ"], "οδός").length, 1);
+    eq("a letter stored as two halves still joins a whole word", find([`a${String.fromCodePoint(0x1d49c)}b a`], "a", { entireWord: true }).length, 1);
+    eq("the count is worded as on a PDF", [T.findCountText(0, 0), T.findCountText(1, 1), T.findCountText(2, 5), T.findCountText(3, 1001)], ["", "1 of 1 match", "2 of 5 matches", "3 of over 1,000 matches"]);
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);
