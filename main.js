@@ -237,7 +237,10 @@ class FinallyAReaderPlugin extends Plugin {
     this.registerDomEvent(doc, 'contextmenu', (e) => this.onContextMenu(e), true);
 
     /* The selection bar and footnote previews: anything that moves the page,
-       or any click outside them, puts them away. */
+       or any click outside them, puts them away. A press in a book reaches
+       this listener too, as the copy the book passes on (EpubView.listen), so
+       this is also what puts them away, and lets go of the card in hand, when
+       the book is clicked. */
     this.registerDomEvent(doc, 'mousedown', (e) => {
       if (!this.selectionBar.contains(e.target)) this.selectionBar.hide();
       this.footnotes.pressed(e);
@@ -911,8 +914,10 @@ class FinallyAReaderPlugin extends Plugin {
   onMouseDown(e) {
     if (e.button !== 0) return;
     /* Only a press in a PDF: pressing a button on the selection bar must not
-       replace where the drag it is acting on began. */
-    if (!this.locate(e)) return;
+       replace where the drag it is acting on began, and neither must the copy
+       a book passes on of a press in it (EpubView.listen). */
+    const hit = this.locate(e);
+    if (!hit || hit.state.kind === 'epub') return;
     this.pointers.down = { x: e.clientX, y: e.clientY };
     this.pointers.up = null;
   }
@@ -2557,10 +2562,33 @@ class EpubView extends FileView {
       if (copy.defaultPrevented) e.preventDefault();
     }, true);
     d.addEventListener('mousedown', (e) => {
-      plugin.selectionBar.hide();
-      /* A click in the book is a click away from the card in hand; it never
-         reaches the window where that is otherwise noticed. */
-      for (const sidebar of plugin.sidebars()) sidebar.pressedElsewhere(e);
+      /* A press in the book never reaches Obsidian's window, where whatever
+         closes on a click elsewhere listens: Obsidian's menus (the tab's More
+         options), and the plugin's own listener in listenTo, which puts away
+         the selection bar and lets go of the card in hand. So a copy is
+         passed on, as a press on the book's frame. Nothing done to the copy
+         changes what the press does in the book. */
+      const frame = win.frameElement;
+      if (frame && frame.isConnected) {
+        const at = frame.getBoundingClientRect();
+        const W = frame.ownerDocument.defaultView;
+        frame.dispatchEvent(new W.MouseEvent('mousedown', {
+          bubbles: true,
+          cancelable: true,
+          view: W,
+          detail: e.detail,
+          screenX: e.screenX,
+          screenY: e.screenY,
+          clientX: e.clientX + at.left,
+          clientY: e.clientY + at.top,
+          button: e.button,
+          buttons: e.buttons,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+        }));
+      }
       this.pressedAt = { x: e.clientX, y: e.clientY };
       plugin.recentView = this;
       /* Clicking into the book makes it the document in front, as clicking
@@ -4426,7 +4454,8 @@ class AnnotationsView extends ItemView {
   }
 
   /* A click anywhere but the card in hand lets it go. Told by the plugin,
-     which listens in every window. */
+     which listens in every window, and hears a press in a book through the
+     copy the book passes on. */
   pressedElsewhere(e) {
     const card = this.cards.get(this.selectedId);
     if (card && !(isNode(e.target) && card.el.contains(e.target))) this.select(null);
