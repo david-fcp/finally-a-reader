@@ -78,7 +78,7 @@ m._compile(
     "resolveBookPath,drmProtected,snapOffset,findQuote,validTextSize,readZip,uprightPage,findQuoteAcross,scopeCss,cssRules,scopeSelectorList," +
     "normalisePalette,movePaletteColour,colourName,selectionButtons,isUnderline,deleteLabel,PALETTES," +
     "validZoom,pdfViewerOf,pruneZooms,placeBox,clampToViewport,sanitiseAnnotations,sidecarPathFor," +
-    "foldForFind,findMatches,findCountText};\n",
+    "foldForFind,findMatches,findCountText,validPlace};\n",
   P
 );
 const PluginClass = m.exports;
@@ -2288,6 +2288,13 @@ console.log("\n--- clampToViewport");
     eq("a letter stored as two halves still joins a whole word", find([`a${String.fromCodePoint(0x1d49c)}b a`], "a", { entireWord: true }).length, 1);
     eq("the count is worded as on a PDF", [T.findCountText(0, 0), T.findCountText(1, 1), T.findCountText(2, 5), T.findCountText(3, 1001)], ["", "1 of 1 match", "2 of 5 matches", "3 of over 1,000 matches"]);
   }
+
+  console.log("\n--- a place in a book (Back and Forward)");
+  eq(
+    "a place in a book, from storage or the tab's history, is two whole numbers from 0",
+    [[3, 120], [0, 0], [-1, 2], [1.5, 2], [1], [1, 2, 3], "1,2", null, undefined].map((at) => T.validPlace(at)),
+    [true, true, false, false, false, false, false, false, false]
+  );
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

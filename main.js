@@ -370,7 +370,7 @@ class FinallyAReaderPlugin extends Plugin {
     if (!stored || typeof stored !== 'object') return out;
     for (const path of Object.keys(stored)) {
       const at = stored[path];
-      if (Array.isArray(at) && at.length === 2 && at.every((n) => Number.isInteger(n) && n >= 0)) out[path] = at;
+      if (validPlace(at)) out[path] = at;
     }
     return out;
   }
@@ -2168,6 +2168,8 @@ class EpubView extends FileView {
     this.frameObserver = null;
     if (this.placeTimer) window.clearTimeout(this.placeTimer);
     this.place = null;
+    /* Or the next book opened in this tab would be held at this one's place. */
+    this.holding = null;
     if (this.book) revokeBook(this.book);
     this.book = null;
     this.frame = null;
@@ -2235,7 +2237,7 @@ class EpubView extends FileView {
     /* Text reflows when the pane is resized, the text size changes, or an
        image arrives, and the highlights must follow it. */
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.holding && Date.now() < this.holding.until) this.scrollToPosition(this.holding.at, 0);
+      if (this.holding && Date.now() < this.holding.until) this.scrollToPlace(this.holding.at, this.holding.top);
       this.scheduleRedraw();
     });
     this.resizeObserver.observe(body);
@@ -2343,6 +2345,61 @@ class EpubView extends FileView {
 
   visible() {
     return !!this.frame && this.frame.clientWidth > 0 && this.frame.clientHeight > 0;
+  }
+
+  /* ---------------------------------------------------- the tab's history */
+
+  /* Where the book is, kept with each step of the tab's history, so that
+     Obsidian's Back and Forward (the arrows in the tab's header, Cmd+Option+
+     Left and Right, a mouse's side buttons) come back to it. */
+  getEphemeralState() {
+    const state = Object.assign({}, super.getEphemeralState());
+    /* Obsidian asks for this as it leaves the book for another file, so
+       nothing here may stop it. */
+    try {
+      const at = this.visible() ? this.topPosition() : null;
+      if (at) {
+        state.mpaPlace = at;
+        /* How far below the top of the window its line was. */
+        const rect = this.rectAt(at);
+        if (rect) state.mpaPlaceTop = Math.round(rect.top);
+      } else if (this.place) {
+        state.mpaPlace = this.place;
+      }
+    } catch (e) {
+      this.plugin.report('could not note the place in the book', e);
+    }
+    return state;
+  }
+
+  setEphemeralState(state) {
+    super.setEphemeralState(state);
+    const at = state && state.mpaPlace;
+    /* A place kept from before the book was changed may be past its end. */
+    if (!validPlace(at) || !this.frame || !this.file || !this.sections[at[0]]) return;
+    const win = this.frame.contentWindow;
+    const top = Number.isFinite(state.mpaPlaceTop) && Math.abs(state.mpaPlaceTop) < win.innerHeight ? state.mpaPlaceTop : 0;
+    this.scrollToPlace(at, top);
+    this.place = at;
+    this.plugin.notePlace(this.file.path, at);
+    /* Held for a moment, as when the book opens: when Back reopens it,
+       pictures still arriving move the text. */
+    this.holding = { at, top, until: Date.now() + 3000 };
+  }
+
+  /* A jump within the book, by a link or a footnote's preview, is a step in
+     the tab's history, as following a link to another note is, so Back
+     returns to where it was made. The tab's history is Obsidian's own and
+     not part of the API it gives plugins, so it is checked for first. */
+  recordJump() {
+    const leaf = this.leaf;
+    if (!leaf || typeof leaf.getHistoryState !== 'function' || !leaf.history || typeof leaf.history.pushState !== 'function') return;
+    const entry = leaf.getHistoryState();
+    /* Marked, because Obsidian leaves out a step whose state matches the
+       last one, which would lose where the book was left when another file
+       is opened in the tab after a jump. The view ignores the mark. */
+    if (entry && entry.state) entry.state = Object.assign({}, entry.state, { state: Object.assign({}, entry.state.state, { mpaJump: true }) });
+    leaf.history.pushState(entry);
   }
 
   /* -------------------------------------------------- offsets and ranges */
@@ -2527,13 +2584,26 @@ class EpubView extends FileView {
   }
 
   scrollToPosition(position, fraction) {
+    const rect = this.rectAt(position);
+    if (rect) this.scrollToRect(rect, fraction);
+  }
+
+  /* Where a place in the book is in the window. */
+  rectAt(position) {
     const at = this.pointAt(position);
-    if (!at) return;
+    if (!at) return null;
     const range = this.frame.contentDocument.createRange();
     range.setStart(at.node, at.offset);
     range.collapse(true);
-    const rect = range.getClientRects()[0] || (at.node.nodeType === 1 ? at.node.getBoundingClientRect() : at.node.parentElement.getBoundingClientRect());
-    this.scrollToRect(rect, fraction);
+    return range.getClientRects()[0] || (at.node.nodeType === 1 ? at.node.getBoundingClientRect() : at.node.parentElement.getBoundingClientRect());
+  }
+
+  /* A place put back where it was in the window: its line at the top, or
+     as far below the top as it was, which keeps a chapter's top margin. */
+  scrollToPlace(position, top) {
+    const rect = this.rectAt(position);
+    /* In one step: a book that scrolls smoothly would cut a second short. */
+    if (rect) this.frame.contentWindow.scrollBy(0, rect.top - (Number.isFinite(top) ? top : 0));
   }
 
   scrollToRect(rect, fraction = 0.3) {
@@ -2682,7 +2752,10 @@ class EpubView extends FileView {
     const href = link.getAttribute('href') || link.getAttributeNS(XLINK_NS, 'href') || '';
     if (href.startsWith('#')) {
       const target = this.linkTarget(link);
-      if (target) this.scrollToRect(target.getBoundingClientRect(), 0.1);
+      if (target) {
+        this.recordJump();
+        this.scrollToRect(target.getBoundingClientRect(), 0.1);
+      }
       return;
     }
     if (/^(https?|mailto):/i.test(href)) window.open(href);
@@ -2889,6 +2962,7 @@ class EpubView extends FileView {
       e.preventDefault();
       e.stopPropagation();
       this.hidePreview();
+      this.recordJump();
       this.scrollToRect(target.getBoundingClientRect(), 0.1);
     });
     d.documentElement.appendChild(el);
@@ -3583,6 +3657,11 @@ function escapeRegExp(s) {
 
 function validTextSize(value) {
   return typeof value === 'number' && TEXT_SIZES.includes(value);
+}
+
+/* A place in a book as stored, [chapter, offset]: two whole numbers from 0. */
+function validPlace(at) {
+  return Array.isArray(at) && at.length === 2 && at.every((n) => Number.isInteger(n) && n >= 0);
 }
 
 /* ------------------------------------------------------- reading the file */
