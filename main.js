@@ -2107,6 +2107,25 @@ class EpubView extends FileView {
     return extension === 'epub';
   }
 
+  /* The file's own items (Rename, Move file to, Delete file, Copy path,
+     Reveal in Finder and the rest) in the tab's More options menu and its
+     right-click menu, as a PDF's tab has them. Obsidian 1.16 adds them only
+     for tabs whose file can be edited, so a book's More options menu was
+     empty and did not open. Added here only when Obsidian hasn't added them,
+     so they never appear twice. */
+  onPaneMenu(menu, source) {
+    let added = false;
+    const ref = this.app.workspace.on('file-menu', (m) => {
+      if (m === menu) added = true;
+    });
+    try {
+      super.onPaneMenu(menu, source);
+    } finally {
+      this.app.workspace.offref(ref);
+    }
+    if (!added && this.file) this.app.workspace.trigger('file-menu', menu, this.file, source, this.leaf);
+  }
+
   async onOpen() {
     this.modeButton = headerButtons(this, {
       mode: () => this.plugin.toggleHighlightMode(),
